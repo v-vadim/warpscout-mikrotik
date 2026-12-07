@@ -245,3 +245,60 @@ func TestExtraScanPublication(t *testing.T) {
 	}
 }
 
+func TestScannerSelection(t *testing.T) {
+	for _, tc := range []struct{ command, binary string }{
+		{"scan -p awg -conf warp.conf", "warpscout"},
+		{"scan -p awg -tg-only -conf warp.conf", "warpscout-tg"},
+		{"scan --tg -conf warp.conf", "warpscout-tg"},
+		{"scan -tg=true -conf warp.conf", "warpscout-tg"},
+		{"scan --tg-only=false -conf warp.conf", "warpscout-tg"},
+		{"scan -conf tg.conf", "warpscout"},
+		{"scan -conf '-tg'", "warpscout"},
+		{"scan -i1 '-tg-only' -conf warp.conf", "warpscout"},
+		{"warpscout scan -tg-only -conf warp.conf", "warpscout"},
+		{"warpscout-tg scan -conf warp.conf", "warpscout-tg"},
+		{"scan -p awg -tg-only -P -tun-ping-count 20 -n 20 -jt 3 -t 3 -exclude-node DME -conf warp.conf", "warpscout-tg"},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			t.Setenv("RUN_MODE", "")
+			t.Setenv("SCAN_COMMAND", tc.command)
+			t.Setenv("INTERVAL_SECONDS", "0")
+			s, err := readSettings()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.binary != tc.binary || s.mode != "auto" || s.args[0] != "scan" {
+				t.Fatal(s)
+			}
+			original, _ := splitArgs(tc.command)
+			if original[0] != "scan" {
+				original = original[1:]
+			}
+			if strings.Join(s.args, "\x00") != strings.Join(original, "\x00") {
+				t.Fatal("scanner arguments changed")
+			}
+		})
+	}
+	for _, command := range []string{"sh -c anything", "warpscout find-junk", "/usr/local/bin/warpscout scan -conf warp.conf", "warpscout"} {
+		args, _ := splitArgs(command)
+		if _, _, err := selectScanner(args); err == nil {
+			t.Fatal("accepted", command)
+		}
+	}
+}
+
+func TestManualMode(t *testing.T) {
+	t.Setenv("RUN_MODE", "manual")
+	t.Setenv("SCAN_COMMAND", "")
+	t.Setenv("INTERVAL_SECONDS", "invalid")
+	t.Setenv("EXTRA_CONFIG_COUNT", "invalid")
+	s, err := readSettings()
+	if err != nil || s.mode != "manual" {
+		t.Fatal(s, err)
+	}
+	t.Setenv("RUN_MODE", "invalid")
+	if _, err = readSettings(); err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+}
+
