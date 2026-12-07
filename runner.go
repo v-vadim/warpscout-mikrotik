@@ -26,6 +26,7 @@ type settings struct {
 	filename, output, state string
 	interval                time.Duration
 	extraCount              int
+	mode, binary            string
 }
 
 // Split arguments with quotes and escapes, without executing shell syntax.
@@ -80,7 +81,16 @@ func splitArgs(s string) ([]string, error) {
 }
 
 func readSettings() (settings, error) {
-	s := settings{output: "/output", state: "/state"}
+	s := settings{output: "/output", state: "/state", mode: strings.TrimSpace(os.Getenv("RUN_MODE"))}
+	if s.mode == "" {
+		s.mode = "auto"
+	}
+	if s.mode != "auto" && s.mode != "manual" {
+		return s, fmt.Errorf("RUN_MODE must be auto or manual")
+	}
+	if s.mode == "manual" {
+		return s, nil
+	}
 	command := strings.TrimSpace(os.Getenv("SCAN_COMMAND"))
 	if command == "" {
 		return s, fmt.Errorf("SCAN_COMMAND is required in Envs list warpscout")
@@ -89,8 +99,9 @@ func readSettings() (settings, error) {
 	if err != nil {
 		return s, err
 	}
-	if len(args) == 0 || args[0] != "scan" {
-		return s, fmt.Errorf("SCAN_COMMAND must start with scan, without warpscout")
+	s.binary, args, err = selectScanner(args)
+	if err != nil {
+		return s, err
 	}
 	count := 0
 	for i, a := range args {
@@ -139,8 +150,8 @@ func readSettings() (settings, error) {
 	return s, nil
 }
 
-func run(ctx context.Context, args []string, dir string) error {
-	cmd := exec.CommandContext(ctx, "/usr/local/bin/warpscout", args...)
+func run(ctx context.Context, binary string, args []string, dir string) error {
+	cmd := exec.CommandContext(ctx, "/usr/local/bin/"+binary, args...)
 	cmd.Dir = dir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -288,8 +299,15 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
+	if s.mode == "manual" {
+		fmt.Println("Manual mode; use warpscout or warpscout-tg in container shell. State: /state; configs: /output")
+		<-ctx.Done()
+		return
+	}
+	fmt.Println("Auto mode; scanner:", s.binary)
+	execute := func(ctx context.Context, args []string, dir string) error { return run(ctx, s.binary, args, dir) }
 	for {
-		err = scanOnce(ctx, s, run)
+		err = scanOnce(ctx, s, execute)
 		if ctx.Err() != nil {
 			return
 		}
@@ -468,5 +486,43 @@ func publishExtras(s settings, configs [][]byte) error {
 		return err
 	}
 	return atomicWrite(manifest, data)
+}
+
+// An explicit executable always wins. Bare scan commands use the original unless
+// they contain a Telegram-specific flag, even when that flag is explicitly false.
+func selectScanner(args []string) (string, []string, error) {
+	binary := ""
+	if len(args) > 0 && (args[0] == "warpscout" || args[0] == "warpscout-tg") {
+		binary = args[0]
+		args = args[1:]
+	}
+	if len(args) == 0 || args[0] != "scan" {
+		return "", nil, fmt.Errorf("SCAN_COMMAND must start with scan, warpscout scan or warpscout-tg scan")
+	}
+	if binary != "" {
+		return binary, args, nil
+	}
+	binary = "warpscout"
+	// Values are not flags, even when quoted values begin with a dash.
+	valueFlags := strings.Fields("a account conf conf-type o output p proto t timeout jt tunnel-jobs n sample port sweep-ports ping-target tun-ping-count node country exclude-node exclude-country best-by mtu dns I interface target through inner-proto gen-i1 i1-sni jc jmin jmax i1 masque-sni masque-attempts padding rekey-after reject-after")
+	takesValue := map[string]bool{}
+	for _, name := range valueFlags {
+		takesValue[name] = true
+	}
+	for i := 1; i < len(args); i++ {
+		if !strings.HasPrefix(args[i], "-") {
+			continue
+		}
+		key, _, equals := strings.Cut(args[i], "=")
+		key = strings.TrimLeft(key, "-")
+		if key == "tg" || key == "tg-only" {
+			binary = "warpscout-tg"
+			break
+		}
+		if takesValue[key] && !equals {
+			i++
+		}
+	}
+	return binary, args, nil
 }
 
